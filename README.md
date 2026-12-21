@@ -106,7 +106,9 @@ LLM local (résumé, actions, chapitres) :
 Les tests du runner Windows utilisent des entrées audio simulées et une sortie
 silencieuse : voir [les contrôles CI sans périphériques réels](docs/ci-audio-windows.md).
 
-- Transcription longue sur CPU possible.
+- Transcription longue sur CPU possible. Pendant la transcription, la mise
+  en veille automatique du PC est empêchée (l'écran peut s'éteindre) ; la
+  mise en veille manuelle et la fermeture du capot ne sont pas empêchées.
 - Modèle défaut large-v3-turbo (~1,6 Go téléchargés, lent sur CPU : prévoir large pour une longue réunion).
 - Pour tester vite : `model = "small"` dans config.toml.
 

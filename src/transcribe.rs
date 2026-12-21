@@ -648,6 +648,42 @@ pub fn download(
 // ---------------------------------------------------------------------------
 // Transcription
 
+/// While a transcription runs, the PC must not fall asleep on its own: the
+/// state is per-thread on Windows and released by `Drop` on that same
+/// thread, error paths included. The screen may still go dark, and a
+/// manual sleep or closing the lid is not prevented. No effect elsewhere.
+struct SleepGuard;
+
+impl SleepGuard {
+    fn new() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::System::Power::{
+                ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+            };
+            // SAFETY: this thread alone holds and releases the state in Drop.
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+            }
+        }
+        Self
+    }
+}
+
+impl Drop for SleepGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
+            // SAFETY: same thread as `new`; ES_CONTINUOUS alone clears the
+            // system-required flag set there.
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+    }
+}
+
 /// Transcribes the meeting. `language` is a whisper code or "auto".
 pub fn transcribe(
     mic: &[f32],
@@ -656,6 +692,7 @@ pub fn transcribe(
     events: &Events,
     abort: &Abort,
 ) -> Result<Transcript, String> {
+    let _sleep = SleepGuard::new();
     validate_language(language)?;
     let _slot = acquire_heavy_slot(events, abort)?;
     let duration_secs = (mic.len().max(computer.len()) / WHISPER_RATE) as i64;
@@ -950,6 +987,7 @@ pub fn transcribe_single(
     events: &Events,
     abort: &Abort,
 ) -> Result<Transcript, String> {
+    let _sleep = SleepGuard::new();
     validate_language(language)?;
     let _slot = acquire_heavy_slot(events, abort)?;
     let duration_secs = (track.len() / WHISPER_RATE) as i64;
@@ -1893,5 +1931,14 @@ mod tests {
             line(20_900, "You", "D'accord."),
         ]);
         assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn sleep_guard_releases_on_drop() {
+        // On Windows this sets and then clears this thread's execution
+        // state; elsewhere it is a no-op. Either way it must not panic and
+        // a second guard right after the first must also work.
+        drop(SleepGuard::new());
+        drop(SleepGuard::new());
     }
 }
