@@ -2938,8 +2938,10 @@ impl Recorder {
                 Err(message) => {
                     eprintln!("{APP_NAME}: chapters: {message}");
                     this.update_chapters_header(!this.chapter_starts.borrow().is_empty());
-                    this.chapters_group
-                        .set_description(Some(&format!("{} could not make chapters", agent.name)));
+                    this.chapters_group.set_description(Some(&format!(
+                        "{} could not make chapters: {message}",
+                        agent.name
+                    )));
                 }
             }
         });

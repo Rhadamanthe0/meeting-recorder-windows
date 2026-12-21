@@ -136,7 +136,7 @@ impl std::fmt::Display for Unavailable {
                 #[cfg(target_os = "windows")]
                 return write!(
                     f,
-                    "Aucun LLM local : lance LM Studio (http://localhost:1234) ou Ollama"
+                    "Aucun LLM local utilisable : lance LM Studio (http://localhost:1234) ou Ollama (http://localhost:11434), avec un modèle de chat local installé"
                 );
                 #[cfg(not(target_os = "windows"))]
                 write!(
@@ -807,11 +807,18 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// Windows: a local OpenAI-compatible LLM instead of `omarchy-default-agent`.
-/// No subprocess, no shell, no tools: a single POST to `/chat/completions`
-/// with `stream: false` and no `tools`/`functions` key, so there is nothing
-/// the model could call back into. LM Studio first, then Ollama's OpenAI
-/// endpoint; `llm_base_url` in the config pins one server instead.
+/// Windows: a local LLM instead of `omarchy-default-agent`. No subprocess,
+/// no shell, no tools: one POST with `stream: false` and no
+/// `tools`/`functions` key, so there is nothing the model could call back
+/// into. LM Studio first, then Ollama; `llm_base_url` in the config pins one
+/// server instead.
+///
+/// Ollama is recognised by its answer on `/api/tags`, not by its port,
+/// because `llm_base_url` may point at either server. With Ollama the
+/// native `/api/chat` is used with `truncate: false` and `shift: false`:
+/// the OpenAI-compatible endpoint silently truncates an over-long prompt,
+/// the native one errors instead. The context size stays the user's
+/// (`OLLAMA_CONTEXT_LENGTH` on the Ollama side); it is never set here.
 #[cfg(target_os = "windows")]
 pub const DEFAULT_LLM_MODEL: &str = "qwen3-4b-instruct";
 #[cfg(target_os = "windows")]
@@ -821,9 +828,33 @@ pub const OLLAMA_BASE: &str = "http://localhost:11434/v1";
 /// How long a probe of one server may take; the chat call itself uses TIMEOUT.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The configured model and the servers to try, in order.
+/// Which wire protocol a discovered server speaks.
 #[cfg(target_os = "windows")]
-fn llm_config() -> (Vec<String>, String) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerKind {
+    Ollama,
+    OpenAi,
+}
+
+/// One model a server listed, reduced to what selection needs.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Debug)]
+struct ServerModel {
+    name: String,
+    cloud: bool,
+    embedding: bool,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Debug)]
+struct Discovered {
+    kind: ServerKind,
+    models: Vec<ServerModel>,
+}
+
+/// The configured model (if any) and the servers to try, in order.
+#[cfg(target_os = "windows")]
+fn llm_config() -> (Vec<String>, Option<String>) {
     let text = std::fs::read_to_string(crate::models::config_file()).unwrap_or_default();
     let base = crate::models::config_value(&text, "llm_base_url")
         .map(|value| value.trim().trim_end_matches('/').to_owned());
@@ -832,7 +863,167 @@ fn llm_config() -> (Vec<String>, String) {
         || vec![LM_STUDIO_BASE.to_owned(), OLLAMA_BASE.to_owned()],
         |b| vec![b],
     );
-    (bases, model.unwrap_or_else(|| DEFAULT_LLM_MODEL.to_owned()))
+    (bases, model)
+}
+
+/// The server root for Ollama's native endpoints: the configured base
+/// without its `/v1` suffix.
+#[cfg(target_os = "windows")]
+fn base_root(base: &str) -> String {
+    base.trim_end_matches('/')
+        .strip_suffix("/v1")
+        .unwrap_or_else(|| base.trim_end_matches('/'))
+        .to_owned()
+}
+
+#[cfg(target_os = "windows")]
+fn is_cloud_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(":cloud") || lower.ends_with("-cloud")
+}
+
+#[cfg(target_os = "windows")]
+fn is_embedding_name(name: &str) -> bool {
+    name.to_lowercase().contains("embed")
+}
+
+/// The model name without registry prefix or tag: `llama3.2:latest` and
+/// `qwen3-4b-instruct` both lose their suffix here.
+#[cfg(target_os = "windows")]
+fn model_base_name(name: &str) -> &str {
+    let last = name.rsplit('/').next().unwrap_or(name);
+    last.split(':').next().unwrap_or(last)
+}
+
+/// Models worth sending a transcript to, best first: the preferred model
+/// when listed, then the others in listed order. Cloud models (the text
+/// would leave the PC) and embedding models (they cannot answer) never
+/// qualify for automatic selection.
+#[cfg(target_os = "windows")]
+fn usable_models(models: &[ServerModel]) -> Vec<String> {
+    let usable: Vec<&ServerModel> = models
+        .iter()
+        .filter(|model| !model.cloud && !model.embedding && !model.name.is_empty())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    if let Some(preferred) = usable
+        .iter()
+        .find(|model| model_base_name(&model.name) == DEFAULT_LLM_MODEL)
+    {
+        out.push(preferred.name.clone());
+    }
+    for model in usable {
+        if !out.contains(&model.name) {
+            out.push(model.name.clone());
+        }
+    }
+    out
+}
+
+/// The models to try on one server: the configured one as-is, or every
+/// usable listed model in preference order.
+#[cfg(target_os = "windows")]
+fn candidate_models(configured: Option<&str>, found: &Discovered) -> Vec<String> {
+    match configured {
+        Some(model) => vec![model.to_owned()],
+        None => usable_models(&found.models),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+#[cfg(target_os = "windows")]
+fn read_body(response: ureq::http::Response<ureq::Body>, limit: u64) -> Result<String, String> {
+    let mut body = String::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(limit)
+        .read_to_string(&mut body)
+        .map_err(|e| e.to_string())?;
+    Ok(body)
+}
+
+#[cfg(target_os = "windows")]
+fn get_json(url: &str, timeout: Duration) -> Result<(u16, serde_json::Value), String> {
+    let response = http_agent(timeout)
+        .get(url)
+        .call()
+        .map_err(|e| format!("{url}: {e}"))?;
+    let status = response.status().as_u16();
+    let body = read_body(response, 1024 * 1024)?;
+    let value = serde_json::from_str(&body).map_err(|e| format!("{url}: bad answer: {e}"))?;
+    Ok((status, value))
+}
+
+/// Asks one server what it is and what it has: Ollama's `/api/tags` when it
+/// answers as Ollama, else the OpenAI-compatible `/models` list.
+#[cfg(target_os = "windows")]
+fn discover(base: &str) -> Result<Discovered, String> {
+    let base = base.trim_end_matches('/');
+    let tags_url = format!("{}/api/tags", base_root(base));
+    if let Ok((200, value)) = get_json(&tags_url, PROBE_TIMEOUT)
+        && let Some(models) = value["models"].as_array()
+    {
+        let models = models
+            .iter()
+            .filter_map(|entry| {
+                let name = entry["name"]
+                    .as_str()
+                    .or_else(|| entry["model"].as_str())?
+                    .to_owned();
+                let cloud = entry["remote_host"]
+                    .as_str()
+                    .is_some_and(|host| !host.is_empty())
+                    || entry["remote_model"]
+                        .as_str()
+                        .is_some_and(|remote| !remote.is_empty())
+                    || is_cloud_name(&name)
+                    || entry["remote_model"]
+                        .as_str()
+                        .is_some_and(is_cloud_name);
+                Some(ServerModel {
+                    embedding: is_embedding_name(&name),
+                    cloud,
+                    name,
+                })
+            })
+            .collect();
+        return Ok(Discovered {
+            kind: ServerKind::Ollama,
+            models,
+        });
+    }
+    let models_url = format!("{base}/models");
+    let (status, value) = get_json(&models_url, PROBE_TIMEOUT)
+        .map_err(|e| format!("{base}: no local LLM answered ({e})"))?;
+    if status != 200 {
+        return Err(format!("{base}: no local LLM answered (HTTP {status})"));
+    }
+    let models = value["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry["id"].as_str()?.to_owned();
+            Some(ServerModel {
+                embedding: is_embedding_name(&name),
+                cloud: is_cloud_name(&name),
+                name,
+            })
+        })
+        .collect();
+    Ok(Discovered {
+        kind: ServerKind::OpenAi,
+        models,
+    })
 }
 
 /// The chat request. Deliberately no `tools`, `functions`, `function_call`
@@ -846,51 +1037,102 @@ fn chat_payload(model: &str, content: &str) -> serde_json::Value {
     })
 }
 
+/// Ollama's native chat request: no truncation and no context shifting, so
+/// an over-long prompt is an error the user can act on, not a silently
+/// shortened transcript.
 #[cfg(target_os = "windows")]
-fn post_chat(base: &str, model: &str, content: &str) -> Result<String, String> {
-    let url = format!("{base}/chat/completions");
-    let body = chat_payload(model, content).to_string();
-    let response = {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(TIMEOUT))
-            .build()
-            .into();
-        agent
-            .post(url.as_str())
-            .header("Content-Type", "application/json")
-            .send(body)
-    }
-    .map_err(|e| format!("{base}: {e}"))?;
-    let mut body = String::new();
-    response
-        .into_body()
-        .into_reader()
-        .take(MAX_ANSWER_BYTES as u64 * 4 + 1024)
-        .read_to_string(&mut body)
-        .map_err(|e| format!("{base}: could not read the answer: {e}"))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("{base}: bad answer: {e}"))?;
-    value["choices"][0]["message"]["content"]
-        .as_str()
-        .map(str::to_owned)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| first_line(&body).unwrap_or_else(|| format!("{base}: empty answer")))
+fn ollama_payload(model: &str, content: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
+        "stream": false,
+        "truncate": false,
+        "shift": false,
+    })
 }
 
-/// The local LLM, when one of the servers answers.
+/// Why a chat call failed, kept apart so a too-long text gets its own say.
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+enum ChatFailure {
+    /// Ollama refused the prompt for the configured context length.
+    ContextTooLong(String),
+    Other(String),
+}
+
+#[cfg(target_os = "windows")]
+fn post_chat(
+    kind: ServerKind,
+    base: &str,
+    model: &str,
+    content: &str,
+) -> Result<String, ChatFailure> {
+    let base = base.trim_end_matches('/');
+    let (url, payload) = match kind {
+        ServerKind::Ollama => (
+            format!("{}/api/chat", base_root(base)),
+            ollama_payload(model, content),
+        ),
+        ServerKind::OpenAi => (
+            format!("{base}/chat/completions"),
+            chat_payload(model, content),
+        ),
+    };
+    let response = http_agent(TIMEOUT)
+        .post(url.as_str())
+        .header("Content-Type", "application/json")
+        .send(payload.to_string())
+        .map_err(|e| ChatFailure::Other(format!("{base}: {e}")))?;
+    let status = response.status().as_u16();
+    let body = read_body(response, MAX_ANSWER_BYTES as u64 * 4 + 1024)
+        .map_err(|e| ChatFailure::Other(format!("{base}: could not read the answer: {e}")))?;
+    if status != 200 {
+        let detail = first_line(&body)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        let lower = body.to_lowercase();
+        if kind == ServerKind::Ollama
+            && (lower.contains("context") || lower.contains("too many tokens"))
+        {
+            return Err(ChatFailure::ContextTooLong(format!(
+                "The text is too long for Ollama's context on {base}: it was not \
+                 truncated. Increase the context in Ollama (for example set \
+                 OLLAMA_CONTEXT_LENGTH when starting it) and try again. \
+                 Ollama said: {detail}"
+            )));
+        }
+        return Err(ChatFailure::Other(format!(
+            "{base}: model {model}: {detail}"
+        )));
+    }
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| ChatFailure::Other(format!("{base}: bad answer: {e}")))?;
+    let answer = match kind {
+        ServerKind::Ollama => value["message"]["content"].as_str(),
+        ServerKind::OpenAi => value["choices"][0]["message"]["content"].as_str(),
+    };
+    answer
+        .map(str::to_owned)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            ChatFailure::Other(
+                first_line(&body).unwrap_or_else(|| format!("{base}: empty answer")),
+            )
+        })
+}
+
+/// The local LLM, when one of the servers has a usable model.
 #[cfg(target_os = "windows")]
 pub fn status() -> Result<Agent, Unavailable> {
-    let (bases, _) = llm_config();
-    for base in &bases {
-        let url = format!("{base}/models");
-        let probe = {
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .timeout_global(Some(PROBE_TIMEOUT))
-                .build()
-                .into();
-            agent.get(url.as_str()).call()
-        };
-        if probe.is_ok() {
+    let (bases, model) = llm_config();
+    status_for(&bases, model.as_deref())
+}
+
+#[cfg(target_os = "windows")]
+fn status_for(bases: &[String], configured: Option<&str>) -> Result<Agent, Unavailable> {
+    for base in bases {
+        if let Ok(found) = discover(base)
+            && !candidate_models(configured, &found).is_empty()
+        {
             return Ok(Agent {
                 id: "local-llm".into(),
                 name: "Local LLM",
@@ -906,26 +1148,65 @@ pub fn status() -> Result<Agent, Unavailable> {
 #[cfg(target_os = "windows")]
 pub fn run(agent: &Agent, prompt: &str, text: &str) -> Result<String, String> {
     let _ = &agent.id;
+    let (bases, model) = llm_config();
+    run_for(&bases, model.as_deref(), prompt, text)
+}
+
+#[cfg(target_os = "windows")]
+fn run_for(
+    bases: &[String],
+    configured: Option<&str>,
+    prompt: &str,
+    text: &str,
+) -> Result<String, String> {
     let full = full_prompt(prompt, text);
     if full.len() > MAX_REQUEST_BYTES {
         return Err("The transcript is too long to send to the agent".into());
     }
-    let (bases, model) = llm_config();
-    let mut last = Unavailable::Unset.to_string();
-    for base in &bases {
-        match post_chat(base, &model, &full) {
-            Ok(answer) => {
-                let tidied = tidy(&answer);
-                let answer = truncate(&tidied, MAX_ANSWER_BYTES);
-                if answer.trim().is_empty() {
-                    return Err("The local model returned nothing".into());
-                }
-                return Ok(answer.to_owned());
+    let mut last: Option<String> = None;
+    let mut saw_no_model = false;
+    let mut attempted = false;
+    for base in bases {
+        let found = match discover(base) {
+            Ok(found) => found,
+            Err(e) => {
+                last = Some(e);
+                continue;
             }
-            Err(e) => last = e,
+        };
+        let candidates = candidate_models(configured, &found);
+        if candidates.is_empty() {
+            saw_no_model = true;
+            last = Some(format!(
+                "{base}: no usable local model (only cloud or embedding models, or none installed)"
+            ));
+            continue;
+        }
+        for model in &candidates {
+            attempted = true;
+            match post_chat(found.kind, base, model, &full) {
+                Ok(answer) => {
+                    let tidied = tidy(&answer);
+                    let answer = truncate(&tidied, MAX_ANSWER_BYTES);
+                    if answer.trim().is_empty() {
+                        return Err("The local model returned nothing".into());
+                    }
+                    return Ok(answer.to_owned());
+                }
+                Err(ChatFailure::ContextTooLong(message)) => return Err(message),
+                Err(ChatFailure::Other(e)) => last = Some(e),
+            }
         }
     }
-    Err(last)
+    if saw_no_model && !attempted {
+        return Err(format!(
+            "No usable local model on the configured server(s) ({}): install a \
+             chat model locally (for example {DEFAULT_LLM_MODEL}) or set \
+             llm_model. Cloud and embedding models are never picked automatically.",
+            bases.join(", ")
+        ));
+    }
+    Err(last.unwrap_or_else(|| Unavailable::Unset.to_string()))
 }
 
 /// `omarchy-meeting-recorder ask "<prompt>"` with the text on stdin, or
@@ -1186,5 +1467,294 @@ not json"#;
         assert!(LM_STUDIO_BASE.contains("localhost:1234"));
         assert!(OLLAMA_BASE.contains("localhost:11434"));
         assert!(Unavailable::Unset.to_string().contains("LM Studio"));
+    }
+
+    #[cfg(target_os = "windows")]
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+        use std::io::Read;
+        let mut raw: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break at + 4;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(_) => return None,
+            }
+        };
+        let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let mut lines = headers.lines();
+        let path = lines.next()?.split_whitespace().nth(1)?.to_owned();
+        let content_length = lines
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while raw.len() - header_end < content_length {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        let body = raw[header_end..(header_end + content_length).min(raw.len())].to_vec();
+        Some((path, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    #[cfg(target_os = "windows")]
+    struct FakeServer {
+        base: String,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl FakeServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(&str, &str) -> (u16, String) + Send + 'static,
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let (seen, halted) = (requests.clone(), stop.clone());
+            let handle = std::thread::spawn(move || {
+                while !halted.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream
+                                .set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let Some((path, body)) = read_http_request(&mut stream) else {
+                                continue;
+                            };
+                            seen.lock().unwrap().push((path.clone(), body.clone()));
+                            let (status, text) = handler(&path, &body);
+                            use std::io::Write;
+                            let reason = match status {
+                                200 => "OK",
+                                400 => "Bad Request",
+                                404 => "Not Found",
+                                _ => "Error",
+                            };
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                                text.len()
+                            );
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            FakeServer {
+                base,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn seen(&self, path: &str) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(seen_path, _)| seen_path == path)
+                .map(|(_, body)| body.clone())
+                .collect()
+        }
+
+        fn paths(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect()
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Drop for FakeServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn ollama_tags(models: &[serde_json::Value]) -> (u16, String) {
+        (200, serde_json::json!({ "models": models }).to_string())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn ollama_chat_answer(body: &str) -> (u16, String) {
+        let model = serde_json::from_str::<serde_json::Value>(body)
+            .map(|value| value["model"].as_str().unwrap_or_default().to_owned())
+            .unwrap_or_default();
+        (
+            200,
+            serde_json::json!({
+                "message": { "role": "assistant", "content": format!("answer from {model}") }
+            })
+            .to_string(),
+        )
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn ollama_empty_list_is_neither_ready_nor_usable() {
+        let server = FakeServer::start(|path, _| match path {
+            "/api/tags" => ollama_tags(&[]),
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+        assert!(status_for(&[server.base.clone()], None).is_err());
+        let error = run_for(&[server.base.clone()], None, "prompt", "text").unwrap_err();
+        assert!(error.contains("No usable local model"), "{error}");
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn ollama_model_404_is_reported_with_the_model() {
+        let server = FakeServer::start(|path, _| match path {
+            "/api/tags" => ollama_tags(&[serde_json::json!({"name": "llama3.2:latest"})]),
+            "/api/chat" => (
+                404,
+                r#"{"error":"model 'llama3.2:latest' not found, try pulling it first"}"#
+                    .to_owned(),
+            ),
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+        assert!(status_for(&[server.base.clone()], None).is_ok());
+        let error = run_for(&[server.base.clone()], None, "prompt", "text").unwrap_err();
+        assert!(error.contains("llama3.2:latest"), "{error}");
+        assert!(error.contains("not found"), "{error}");
+        assert!(server.paths().iter().all(|path| path != "/chat/completions"));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn ollama_only_cloud_or_embedding_models_are_never_picked() {
+        let server = FakeServer::start(|path, _| match path {
+            "/api/tags" => ollama_tags(&[
+                serde_json::json!({"name": "nomic-embed-text:latest"}),
+                serde_json::json!({"name": "gpt-oss:120b-cloud"}),
+                serde_json::json!({
+                    "name": "someone/coder:latest",
+                    "remote_host": "https://example.invalid",
+                    "remote_model": "coder:latest"
+                }),
+            ]),
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+        assert!(status_for(&[server.base.clone()], None).is_err());
+        let error = run_for(&[server.base.clone()], None, "prompt", "text").unwrap_err();
+        assert!(error.contains("No usable local model"), "{error}");
+        assert!(server.seen("/api/chat").is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn ollama_prefers_qwen_and_skips_cloud_and_embedding() {
+        let server = FakeServer::start(|path, body| match path {
+            "/api/tags" => ollama_tags(&[
+                serde_json::json!({"name": "nomic-embed-text:latest"}),
+                serde_json::json!({"name": "tinyllama:cloud"}),
+                serde_json::json!({"name": "llama3.2:latest"}),
+                serde_json::json!({"name": "qwen3-4b-instruct:latest"}),
+            ]),
+            "/api/chat" => ollama_chat_answer(body),
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+        let answer = run_for(&[server.base.clone()], None, "prompt", "text").unwrap();
+        assert_eq!(answer, "answer from qwen3-4b-instruct:latest");
+        let chats = server.seen("/api/chat");
+        assert_eq!(chats.len(), 1);
+        let sent: serde_json::Value = serde_json::from_str(&chats[0]).unwrap();
+        assert_eq!(sent["truncate"], false);
+        assert_eq!(sent["shift"], false);
+        assert_eq!(sent["stream"], false);
+        assert!(sent.get("tools").is_none());
+        assert!(sent.get("functions").is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_configured_model_is_used_as_is() {
+        let server = FakeServer::start(|path, body| match path {
+            "/api/tags" => ollama_tags(&[serde_json::json!({"name": "llama3.2:latest"})]),
+            "/api/chat" => ollama_chat_answer(body),
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+        let answer = run_for(
+            &[server.base.clone()],
+            Some("my-chosen-model"),
+            "prompt",
+            "text",
+        )
+        .unwrap();
+        assert_eq!(answer, "answer from my-chosen-model");
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn ollama_too_long_text_says_to_raise_the_context() {
+        let server = FakeServer::start(|path, _| match path {
+            "/api/tags" => ollama_tags(&[serde_json::json!({"name": "llama3.2:latest"})]),
+            "/api/chat" => (
+                400,
+                r#"{"error":"prompt length exceeds the context length"}"#.to_owned(),
+            ),
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+        let error = run_for(&[server.base.clone()], None, "prompt", "text").unwrap_err();
+        assert!(error.contains("too long for Ollama's context"), "{error}");
+        assert!(error.contains("OLLAMA_CONTEXT_LENGTH"), "{error}");
+        assert!(error.contains("not truncated"), "{error}");
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn lm_studio_keeps_the_openai_endpoint() {
+        let server = FakeServer::start(|path, body| match path {
+            "/v1/models" => (
+                200,
+                serde_json::json!({ "data": [{ "id": "lm-local-model" }] }).to_string(),
+            ),
+            "/v1/chat/completions" => {
+                let _ = body;
+                (
+                    200,
+                    serde_json::json!({
+                        "choices": [{ "message": { "content": "lm answer" } }]
+                    })
+                    .to_string(),
+                )
+            }
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+        let base = format!("{}/v1", server.base);
+        let answer = run_for(&[base], None, "prompt", "text").unwrap();
+        assert_eq!(answer, "lm answer");
+        let paths = server.paths();
+        assert!(paths.iter().any(|path| path == "/v1/chat/completions"));
+        assert!(paths.iter().all(|path| path != "/api/chat"));
+        let sent: serde_json::Value =
+            serde_json::from_str(&server.seen("/v1/chat/completions")[0]).unwrap();
+        assert_eq!(sent["model"].as_str(), Some("lm-local-model"));
+        assert!(sent.get("tools").is_none());
+        assert!(sent.get("functions").is_none());
     }
 }
