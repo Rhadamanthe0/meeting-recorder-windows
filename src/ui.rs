@@ -2222,21 +2222,58 @@ impl Recorder {
             *this.manifest.borrow_mut() = Some(manifest);
             *this.result_dir.borrow_mut() = Some(out.clone());
 
-            let result = this
-                .run_transcription(Tracks::Raw(staging.clone()), language)
-                .await;
+            // The raw tracks go only when the saved meeting is verified
+            // whole (audio, both kept tracks and manifest, durations
+            // included); the manifest duration above was computed before
+            // any removal. Otherwise they stay and recovery can offer them,
+            // and transcription reads them as before.
             let report = meeting::SaveReport {
                 audio: saved.0,
                 tracks: saved.1,
                 manifest: manifest_ok,
             };
-            // The kept tracks are enough to transcribe again; the raw files
-            // go only when everything (audio, tracks, manifest, transcript)
-            // is safely on disk.
-            if report.ok() && result.is_ok() {
-                let _ = std::fs::remove_dir_all(&staging);
-            }
+            let manifest_path = meeting::find(&out);
+            let (check_staging, check_out) = (staging.clone(), out.clone());
+            let files_verified = gio::spawn_blocking(move || {
+                manifest_path.as_ref().is_some_and(|path| {
+                    export::exports_verified(
+                        &check_staging.join("mic.raw"),
+                        &check_staging.join("system.raw"),
+                        &check_out,
+                        format,
+                        path,
+                    )
+                })
+            })
+            .await
+            .unwrap_or(false);
+            let verified = report.ok() && files_verified;
+            let mut removal_problem = None;
+            let tracks = if verified {
+                if let Err(e) = std::fs::remove_dir_all(&staging) {
+                    removal_problem = Some(format!("Could not remove the raw tracks: {e}"));
+                }
+                Tracks::Kept(out.clone())
+            } else {
+                Tracks::Raw(staging.clone())
+            };
+
+            let result = this.run_transcription(tracks, language).await;
             let mut problems = report.problems().join(" ");
+            if !verified {
+                if !problems.is_empty() {
+                    problems.push(' ');
+                }
+                problems.push_str(
+                    "Saved audio could not be fully verified, so the raw tracks were kept.",
+                );
+            }
+            if let Some(e) = removal_problem {
+                if !problems.is_empty() {
+                    problems.push(' ');
+                }
+                problems.push_str(&format!("{e}."));
+            }
             if let Some(e) = capture_error {
                 if !problems.is_empty() {
                     problems.push(' ');
