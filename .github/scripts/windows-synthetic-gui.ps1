@@ -181,6 +181,7 @@ try {
     while (-not $ciRecording -and [DateTime]::UtcNow -lt $ciDeadline) {
         if (-not $ciPending.Wait(2000)) { continue }
         $ciLine = $ciPending.Result
+        if ($null -eq $ciLine) { throw "Synthetic recorder closed the pipe before the expected state" }
         if ($ciLine) {
             $ciStatus = $ciLine | ConvertFrom-Json
             if ($ciStatus.state -eq "recording") { $ciRecording = $true }
@@ -188,7 +189,14 @@ try {
         if (-not $ciRecording) { $ciPending = $reader.ReadLineAsync() }
     }
     if (-not $ciRecording) { throw "Synthetic recorder did not enter recording state after start command" }
-    Start-Sleep -Seconds 3
+    # Keep reading while recording: status lines come every 50 ms, and the app
+    # disconnects a client whose four-line queue is full.
+    $ciDeadline = [DateTime]::UtcNow.AddSeconds(3)
+    while ([DateTime]::UtcNow -lt $ciDeadline) {
+        $ciPending = $reader.ReadLineAsync()
+        if (-not $ciPending.Wait(5000)) { throw "Synthetic recorder stopped sending its status while recording" }
+        if ($null -eq $ciPending.Result) { throw "Synthetic recorder closed the pipe while recording" }
+    }
     $ciBytes = [Text.Encoding]::UTF8.GetBytes("stop`n")
     $pipe.Write($ciBytes, 0, $ciBytes.Length); $pipe.Flush()
     $ciDeadline = [DateTime]::UtcNow.AddSeconds(180)
@@ -201,6 +209,7 @@ try {
             continue
         }
         $ciLine = $ciPending.Result
+        if ($null -eq $ciLine) { throw "Synthetic recorder closed the pipe before the expected state" }
         if ($ciLine) {
             $ciStatus = $ciLine | ConvertFrom-Json
             if ($ciStatus.state -eq "done") { $ciDone = $true }
