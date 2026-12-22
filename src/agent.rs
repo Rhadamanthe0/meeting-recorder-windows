@@ -2,8 +2,9 @@
 //! (`omarchy-default-agent`), headless and without tools.
 //!
 //! On Windows the Unix sandbox (subprocess, setsid, ulimit) cannot run, so
-//! the same `run`/`cli` API talks to a local OpenAI-compatible LLM instead
-//! (LM Studio, then Ollama): one `/chat/completions` POST with no tools.
+//! the same `run`/`cli` API talks to a local LLM instead (LM Studio, then
+//! Ollama): one POST with no tools — `/chat/completions` for LM Studio and
+//! other OpenAI-compatible servers, the native `/api/chat` for Ollama.
 //!
 //! This is a port of the runner in the text-transform plugin
 //! (github.com/jankeesvw/omarchy-text-transform, `bin/text-transform`: agent
@@ -895,38 +896,30 @@ fn model_base_name(name: &str) -> &str {
     last.split(':').next().unwrap_or(last)
 }
 
-/// Models worth sending a transcript to, best first: the preferred model
-/// when listed, then the others in listed order. Cloud models (the text
-/// would leave the PC) and embedding models (they cannot answer) never
-/// qualify for automatic selection.
+/// The one model worth sending a transcript to on a server: the preferred
+/// model when listed, else the first usable listed model. Cloud models
+/// (the text would leave the PC) and embedding models (they cannot
+/// answer) never qualify for automatic selection.
 #[cfg(target_os = "windows")]
-fn usable_models(models: &[ServerModel]) -> Vec<String> {
+fn chosen_model(models: &[ServerModel]) -> Option<String> {
     let usable: Vec<&ServerModel> = models
         .iter()
         .filter(|model| !model.cloud && !model.embedding && !model.name.is_empty())
         .collect();
-    let mut out: Vec<String> = Vec::new();
-    if let Some(preferred) = usable
+    usable
         .iter()
         .find(|model| model_base_name(&model.name) == DEFAULT_LLM_MODEL)
-    {
-        out.push(preferred.name.clone());
-    }
-    for model in usable {
-        if !out.contains(&model.name) {
-            out.push(model.name.clone());
-        }
-    }
-    out
+        .or_else(|| usable.first())
+        .map(|model| model.name.clone())
 }
 
-/// The models to try on one server: the configured one as-is, or every
-/// usable listed model in preference order.
+/// The model to try on one server: the configured one as-is, or the single
+/// chosen listed model.
 #[cfg(target_os = "windows")]
-fn candidate_models(configured: Option<&str>, found: &Discovered) -> Vec<String> {
+fn selected_model(configured: Option<&str>, found: &Discovered) -> Option<String> {
     match configured {
-        Some(model) => vec![model.to_owned()],
-        None => usable_models(&found.models),
+        Some(model) => Some(model.to_owned()),
+        None => chosen_model(&found.models),
     }
 }
 
@@ -1055,9 +1048,31 @@ fn ollama_payload(model: &str, content: &str) -> serde_json::Value {
 #[cfg(target_os = "windows")]
 #[derive(Debug)]
 enum ChatFailure {
-    /// Ollama refused the prompt for the configured context length.
+    /// Ollama refused the prompt, or stopped the answer, for the
+    /// configured context length.
     ContextTooLong(String),
+    /// The server did not answer within the timeout: stop, do not try
+    /// another model or server with the same question.
+    TimedOut(String),
     Other(String),
+}
+
+#[cfg(target_os = "windows")]
+fn ollama_context_message(base: &str, detail: &str) -> String {
+    format!(
+        "The text is too long for Ollama's context on {base}: it was not \
+         truncated. Increase the context in Ollama (for example set \
+         OLLAMA_CONTEXT_LENGTH when starting it) and try again. \
+         Ollama said: {detail}"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn timed_out(base: &str, timeout: Duration) -> ChatFailure {
+    ChatFailure::TimedOut(format!(
+        "{base}: the local LLM did not answer within {timeout:?}; \
+         not trying another model or server with the same question"
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -1066,6 +1081,7 @@ fn post_chat(
     base: &str,
     model: &str,
     content: &str,
+    timeout: Duration,
 ) -> Result<String, ChatFailure> {
     let base = base.trim_end_matches('/');
     let (url, payload) = match kind {
@@ -1078,14 +1094,26 @@ fn post_chat(
             chat_payload(model, content),
         ),
     };
-    let response = http_agent(TIMEOUT)
+    let response = http_agent(timeout)
         .post(url.as_str())
         .header("Content-Type", "application/json")
         .send(payload.to_string())
-        .map_err(|e| ChatFailure::Other(format!("{base}: {e}")))?;
+        .map_err(|e| {
+            let text = e.to_string().to_lowercase();
+            if text.contains("timed out") || text.contains("timeout") {
+                timed_out(base, timeout)
+            } else {
+                ChatFailure::Other(format!("{base}: {e}"))
+            }
+        })?;
     let status = response.status().as_u16();
-    let body = read_body(response, MAX_ANSWER_BYTES as u64 * 4 + 1024)
-        .map_err(|e| ChatFailure::Other(format!("{base}: could not read the answer: {e}")))?;
+    let body = read_body(response, MAX_ANSWER_BYTES as u64 * 4 + 1024).map_err(|e| {
+        if e.to_lowercase().contains("timed out") {
+            timed_out(base, timeout)
+        } else {
+            ChatFailure::Other(format!("{base}: could not read the answer: {e}"))
+        }
+    })?;
     if status != 200 {
         let detail = first_line(&body)
             .unwrap_or_else(|| format!("HTTP {status}"));
@@ -1093,11 +1121,8 @@ fn post_chat(
         if kind == ServerKind::Ollama
             && (lower.contains("context") || lower.contains("too many tokens"))
         {
-            return Err(ChatFailure::ContextTooLong(format!(
-                "The text is too long for Ollama's context on {base}: it was not \
-                 truncated. Increase the context in Ollama (for example set \
-                 OLLAMA_CONTEXT_LENGTH when starting it) and try again. \
-                 Ollama said: {detail}"
+            return Err(ChatFailure::ContextTooLong(ollama_context_message(
+                base, &detail,
             )));
         }
         return Err(ChatFailure::Other(format!(
@@ -1106,6 +1131,14 @@ fn post_chat(
     }
     let value: serde_json::Value = serde_json::from_str(&body)
         .map_err(|e| ChatFailure::Other(format!("{base}: bad answer: {e}")))?;
+    // With shift: false, Ollama stops at the context limit instead of
+    // shifting: a cut-off answer must not pass for a whole one.
+    if kind == ServerKind::Ollama && value["done_reason"].as_str() == Some("length") {
+        return Err(ChatFailure::ContextTooLong(ollama_context_message(
+            base,
+            "the answer stopped at the context limit (done_reason: length)",
+        )));
+    }
     let answer = match kind {
         ServerKind::Ollama => value["message"]["content"].as_str(),
         ServerKind::OpenAi => value["choices"][0]["message"]["content"].as_str(),
@@ -1131,7 +1164,7 @@ pub fn status() -> Result<Agent, Unavailable> {
 fn status_for(bases: &[String], configured: Option<&str>) -> Result<Agent, Unavailable> {
     for base in bases {
         if let Ok(found) = discover(base)
-            && !candidate_models(configured, &found).is_empty()
+            && selected_model(configured, &found).is_some()
         {
             return Ok(Agent {
                 id: "local-llm".into(),
@@ -1159,6 +1192,20 @@ fn run_for(
     prompt: &str,
     text: &str,
 ) -> Result<String, String> {
+    run_for_with_timeout(bases, configured, prompt, text, TIMEOUT)
+}
+
+/// One model per server, and the next server only when this one does not
+/// answer, has no usable model, or refuses quickly. A call that times out
+/// stops the whole chain with its own message.
+#[cfg(target_os = "windows")]
+fn run_for_with_timeout(
+    bases: &[String],
+    configured: Option<&str>,
+    prompt: &str,
+    text: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     let full = full_prompt(prompt, text);
     if full.len() > MAX_REQUEST_BYTES {
         return Err("The transcript is too long to send to the agent".into());
@@ -1174,28 +1221,27 @@ fn run_for(
                 continue;
             }
         };
-        let candidates = candidate_models(configured, &found);
-        if candidates.is_empty() {
+        let Some(model) = selected_model(configured, &found) else {
             saw_no_model = true;
             last = Some(format!(
                 "{base}: no usable local model (only cloud or embedding models, or none installed)"
             ));
             continue;
-        }
-        for model in &candidates {
-            attempted = true;
-            match post_chat(found.kind, base, model, &full) {
-                Ok(answer) => {
-                    let tidied = tidy(&answer);
-                    let answer = truncate(&tidied, MAX_ANSWER_BYTES);
-                    if answer.trim().is_empty() {
-                        return Err("The local model returned nothing".into());
-                    }
-                    return Ok(answer.to_owned());
+        };
+        attempted = true;
+        match post_chat(found.kind, base, &model, &full, timeout) {
+            Ok(answer) => {
+                let tidied = tidy(&answer);
+                let answer = truncate(&tidied, MAX_ANSWER_BYTES);
+                if answer.trim().is_empty() {
+                    return Err("The local model returned nothing".into());
                 }
-                Err(ChatFailure::ContextTooLong(message)) => return Err(message),
-                Err(ChatFailure::Other(e)) => last = Some(e),
+                return Ok(answer.to_owned());
             }
+            Err(ChatFailure::ContextTooLong(message) | ChatFailure::TimedOut(message)) => {
+                return Err(message);
+            }
+            Err(ChatFailure::Other(e)) => last = Some(e),
         }
     }
     if saw_no_model && !attempted {
@@ -1723,6 +1769,57 @@ not json"#;
         assert!(error.contains("too long for Ollama's context"), "{error}");
         assert!(error.contains("OLLAMA_CONTEXT_LENGTH"), "{error}");
         assert!(error.contains("not truncated"), "{error}");
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn ollama_answer_stopped_at_the_context_limit_is_an_error() {
+        let server = FakeServer::start(|path, _| match path {
+            "/api/tags" => ollama_tags(&[serde_json::json!({"name": "llama3.2:latest"})]),
+            "/api/chat" => (
+                200,
+                serde_json::json!({
+                    "message": { "role": "assistant", "content": "partial answer" },
+                    "done_reason": "length"
+                })
+                .to_string(),
+            ),
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+        let error = run_for(&[server.base.clone()], None, "prompt", "text").unwrap_err();
+        assert!(error.contains("too long for Ollama's context"), "{error}");
+        assert!(error.contains("OLLAMA_CONTEXT_LENGTH"), "{error}");
+        assert!(error.contains("done_reason: length"), "{error}");
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_timeout_stops_the_chain_without_trying_the_next_server() {
+        let slow = FakeServer::start(|path, body| match path {
+            "/api/tags" => ollama_tags(&[serde_json::json!({"name": "llama3.2:latest"})]),
+            "/api/chat" => {
+                std::thread::sleep(Duration::from_secs(3));
+                ollama_chat_answer(body)
+            }
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+        let next = FakeServer::start(|path, body| match path {
+            "/api/tags" => ollama_tags(&[serde_json::json!({"name": "llama3.2:latest"})]),
+            "/api/chat" => ollama_chat_answer(body),
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+        let started = std::time::Instant::now();
+        let error = run_for_with_timeout(
+            &[slow.base.clone(), next.base.clone()],
+            None,
+            "prompt",
+            "text",
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(error.contains("did not answer within"), "{error}");
+        assert!(next.seen("/api/chat").is_empty());
     }
 
     #[test]
