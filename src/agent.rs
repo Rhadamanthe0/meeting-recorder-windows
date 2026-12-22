@@ -1301,6 +1301,9 @@ pub fn cli(args: &[String]) -> gtk::glib::ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "windows")]
+    use std::slice::from_ref;
+
     use super::*;
 
     #[test]
@@ -1663,8 +1666,8 @@ not json"#;
             "/api/tags" => ollama_tags(&[]),
             _ => (404, r#"{"error":"not found"}"#.to_owned()),
         });
-        assert!(status_for(&[server.base.clone()], None).is_err());
-        let error = run_for(&[server.base.clone()], None, "prompt", "text").unwrap_err();
+        assert!(status_for(from_ref(&server.base), None).is_err());
+        let error = run_for(from_ref(&server.base), None, "prompt", "text").unwrap_err();
         assert!(error.contains("No usable local model"), "{error}");
     }
 
@@ -1680,8 +1683,8 @@ not json"#;
             ),
             _ => (404, r#"{"error":"not found"}"#.to_owned()),
         });
-        assert!(status_for(&[server.base.clone()], None).is_ok());
-        let error = run_for(&[server.base.clone()], None, "prompt", "text").unwrap_err();
+        assert!(status_for(from_ref(&server.base), None).is_ok());
+        let error = run_for(from_ref(&server.base), None, "prompt", "text").unwrap_err();
         assert!(error.contains("llama3.2:latest"), "{error}");
         assert!(error.contains("not found"), "{error}");
         assert!(server.paths().iter().all(|path| path != "/chat/completions"));
@@ -1702,8 +1705,8 @@ not json"#;
             ]),
             _ => (404, r#"{"error":"not found"}"#.to_owned()),
         });
-        assert!(status_for(&[server.base.clone()], None).is_err());
-        let error = run_for(&[server.base.clone()], None, "prompt", "text").unwrap_err();
+        assert!(status_for(from_ref(&server.base), None).is_err());
+        let error = run_for(from_ref(&server.base), None, "prompt", "text").unwrap_err();
         assert!(error.contains("No usable local model"), "{error}");
         assert!(server.seen("/api/chat").is_empty());
     }
@@ -1721,7 +1724,7 @@ not json"#;
             "/api/chat" => ollama_chat_answer(body),
             _ => (404, r#"{"error":"not found"}"#.to_owned()),
         });
-        let answer = run_for(&[server.base.clone()], None, "prompt", "text").unwrap();
+        let answer = run_for(from_ref(&server.base), None, "prompt", "text").unwrap();
         assert_eq!(answer, "answer from qwen3-4b-instruct:latest");
         let chats = server.seen("/api/chat");
         assert_eq!(chats.len(), 1);
@@ -1742,7 +1745,7 @@ not json"#;
             _ => (404, r#"{"error":"not found"}"#.to_owned()),
         });
         let answer = run_for(
-            &[server.base.clone()],
+            from_ref(&server.base),
             Some("my-chosen-model"),
             "prompt",
             "text",
@@ -1762,7 +1765,7 @@ not json"#;
             ),
             _ => (404, r#"{"error":"not found"}"#.to_owned()),
         });
-        let error = run_for(&[server.base.clone()], None, "prompt", "text").unwrap_err();
+        let error = run_for(from_ref(&server.base), None, "prompt", "text").unwrap_err();
         assert!(error.contains("too long for Ollama's context"), "{error}");
         assert!(error.contains("OLLAMA_CONTEXT_LENGTH"), "{error}");
         assert!(error.contains("not truncated"), "{error}");
@@ -1783,7 +1786,7 @@ not json"#;
             ),
             _ => (404, r#"{"error":"not found"}"#.to_owned()),
         });
-        let error = run_for(&[server.base.clone()], None, "prompt", "text").unwrap_err();
+        let error = run_for(from_ref(&server.base), None, "prompt", "text").unwrap_err();
         assert!(error.contains("too long for Ollama's context"), "{error}");
         assert!(error.contains("OLLAMA_CONTEXT_LENGTH"), "{error}");
         assert!(error.contains("done_reason: length"), "{error}");
