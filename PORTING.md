@@ -23,9 +23,15 @@ diarisation Nemotron ONNX, résumé via LM Studio/Ollama OpenAI-compatible).
 - `src/action_process.rs` : Job Objects pour les actions et les outils audio
   (lecture, import, export, décodage, sondes et formes d'onde), avec arrêt des
   descendants à la fermeture du job, y compris lors d'un crash du processus.
-- `src/agent.rs` : LLM local OpenAI-compatible — LM Studio
-  `http://localhost:1234/v1` puis Ollama `http://localhost:11434/v1`,
-  config `llm_base_url` / `llm_model` (défaut `qwen3-4b-instruct`), sans outils.
+- `src/agent.rs` : LLM local — LM Studio `http://localhost:1234/v1` puis
+  Ollama `http://localhost:11434/v1`, config `llm_base_url` / `llm_model`,
+  sans outils. Les modèles sont découverts sur le serveur (`/api/tags`
+  pour Ollama, `/models` sinon) : `llm_model` réglé est employé tel quel,
+  sinon `qwen3-4b-instruct` s'il est listé, puis le premier modèle local
+  qui n'est ni cloud ni embedding. Ollama est reconnu par sa réponse et
+  utilisé via `/api/chat` (`stream`, `truncate` et `shift` à false, donc
+  erreur explicite si le texte dépasse le contexte ; `num_ctx` n'est
+  jamais réglé par l'app) ; LM Studio garde `/v1/chat/completions`.
 - `hyprctl`/bar-widget neutralisés (`should_offer() == false` sur Windows).
 - Packaging V1 : `README.md` (fork), MSI per-user WiX v3 (`packaging/windows/`,
   construit en CI, publié en release ; `MeetingRecorder-<version>.msi`,

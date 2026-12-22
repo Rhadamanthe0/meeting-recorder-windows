@@ -35,7 +35,10 @@ jobs:
     env:
       # Binaire portable, pas de -march=native du runner (crash AVX512 sur CPU cibles).
       GGML_NATIVE: "OFF"
-      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
+      # Version épinglée : avec Rust 1.100.1, le script de build d'ort-sys
+      # 2.0.0-rc.13 échoue (dossier de target introuvable). Garder la même version
+      # dans windows.yml et release.yml.
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-gnu
       # Même locale UTF-8 que le workflow `windows`.
       LANG: C.UTF-8
       LC_ALL: C.UTF-8
@@ -86,10 +89,10 @@ jobs:
           Write-Output "[ci] version OK : $cargo"
 
       # Même stratégie GTK que windows.yml : hôte GNU aligné sur MinGW UCRT64.
-      - name: Install Rust stable GNU
+      - name: Install Rust GNU épinglé
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          toolchain: stable-x86_64-pc-windows-gnu
+          toolchain: 1.99.1-x86_64-pc-windows-gnu
           targets: x86_64-pc-windows-gnu
           # Éteint le warning rustfmt non fatal vu en log CI.
           components: rustfmt

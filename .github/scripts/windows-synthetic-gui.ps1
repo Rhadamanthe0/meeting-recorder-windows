@@ -42,6 +42,63 @@ function Assert-SyntheticBinary($Exe, $Output, $Clock) {
 }
 $startupClock = [Diagnostics.Stopwatch]::StartNew()
 Assert-SyntheticBinary $Exe $Output $startupClock
+# --- Raw-tracks regression setup (before launch) ---
+# Unknown Whisper model: models::ensure() errors before any download, so the
+# transcription fails after the meeting audio/tracks/manifest are saved.
+$ciAppName = "meeting-recorder-ci-audio"
+$ciConfigDir = Join-Path $env:APPDATA $ciAppName
+$ciConfigFile = Join-Path $ciConfigDir "config.toml"
+$ciConfigDirExisted = Test-Path -LiteralPath $ciConfigDir
+$ciConfigExisted = Test-Path -LiteralPath $ciConfigFile
+$ciConfigBackup = $null
+if ($ciConfigExisted) { $ciConfigBackup = [IO.File]::ReadAllText($ciConfigFile) }
+$ciRootLines = @()
+$ciTableLines = @()
+if ($ciConfigExisted) {
+    $inTable = $false
+    foreach ($line in ($ciConfigBackup -split "`r?`n")) {
+        if ($line.Trim().StartsWith("[")) { $inTable = $true }
+        if ($inTable) { $ciTableLines += $line; continue }
+        if ($line.Trim() -match '^model\s*=') { continue }
+        $ciRootLines += $line
+    }
+}
+New-Item -ItemType Directory -Force -Path $ciConfigDir | Out-Null
+# Root keys first: config_value() only reads keys before the first table.
+$ciConfigText = (@($ciRootLines) + 'model = "ci-missing-model"' + @($ciTableLines)) -join "`n"
+[IO.File]::WriteAllText($ciConfigFile, $ciConfigText + "`n", [Text.UTF8Encoding]::new($false))
+# Bogus speaker-model files at/above nemotron::ensure() minimum sizes: the
+# load fails fast (non-fatal for voices) instead of downloading first.
+$ciSeedCreated = @()
+$ciNemotronDir = Join-Path $env:APPDATA "$ciAppName\models\nemotron-3-diarization"
+$ciNemotronDirExisted = Test-Path -LiteralPath $ciNemotronDir
+foreach ($seed in @(@{ Name = "model_quantized.onnx"; Bytes = 300000 }, @{ Name = "model_quantized.onnx_data"; Bytes = 120000000 })) {
+    $seedPath = Join-Path $ciNemotronDir $seed.Name
+    if (-not (Test-Path -LiteralPath $seedPath)) {
+        New-Item -ItemType Directory -Force -Path $ciNemotronDir | Out-Null
+        $stream = [IO.File]::Create($seedPath)
+        try { $stream.SetLength($seed.Bytes) } finally { $stream.Dispose() }
+        $ciSeedCreated += $seedPath
+    }
+}
+# Snapshots: only directories created by this test are checked/cleaned below.
+$ciMeetingsRoot = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "Meetings"
+$ciMeetingsBefore = @()
+if (Test-Path -LiteralPath $ciMeetingsRoot) {
+    $ciMeetingsBefore = @(Get-ChildItem -LiteralPath $ciMeetingsRoot -Directory | ForEach-Object { $_.FullName })
+}
+$ciStagingRoots = @(
+    (Join-Path $env:LOCALAPPDATA "cache\$ciAppName"),
+    (Join-Path $env:LOCALAPPDATA $ciAppName),
+    (Join-Path $env:TEMP $ciAppName)
+)
+$ciStagingBefore = @()
+foreach ($root in $ciStagingRoots) {
+    if (Test-Path -LiteralPath $root) {
+        $ciStagingBefore += @(Get-ChildItem -LiteralPath $root -Directory | ForEach-Object { $_.FullName })
+    }
+}
+$ciRawTestMeeting = $null
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System;
@@ -113,6 +170,78 @@ try {
         } else { Write-Output "[ci] Window image exceeds inline limit; use synthetic-audio-results artifact" }
     } finally { $graphics.Dispose(); $bitmap.Dispose() }
     Write-Output "Synthetic GUI and isolated IPC rendered successfully; no hardware audio endpoint opened"
+    # --- Raw-tracks regression: a failed transcription must not leave the
+    # staging folder behind once the meeting itself is saved. ---
+    $ciTitle = "CI raw tracks check"
+    $ciBytes = [Text.Encoding]::UTF8.GetBytes("start $ciTitle`n")
+    $pipe.Write($ciBytes, 0, $ciBytes.Length); $pipe.Flush()
+    $ciDeadline = [DateTime]::UtcNow.AddSeconds(15)
+    $ciRecording = $false
+    $ciPending = $reader.ReadLineAsync()
+    while (-not $ciRecording -and [DateTime]::UtcNow -lt $ciDeadline) {
+        if (-not $ciPending.Wait(2000)) { continue }
+        $ciLine = $ciPending.Result
+        if ($null -eq $ciLine) { throw "Synthetic recorder closed the pipe before the expected state" }
+        if ($ciLine) {
+            $ciStatus = $ciLine | ConvertFrom-Json
+            if ($ciStatus.state -eq "recording") { $ciRecording = $true }
+        }
+        if (-not $ciRecording) { $ciPending = $reader.ReadLineAsync() }
+    }
+    if (-not $ciRecording) { throw "Synthetic recorder did not enter recording state after start command" }
+    # Keep reading while recording: status lines come every 50 ms, and the app
+    # disconnects a client whose four-line queue is full.
+    $ciDeadline = [DateTime]::UtcNow.AddSeconds(3)
+    while ([DateTime]::UtcNow -lt $ciDeadline) {
+        $ciPending = $reader.ReadLineAsync()
+        if (-not $ciPending.Wait(5000)) { throw "Synthetic recorder stopped sending its status while recording" }
+        if ($null -eq $ciPending.Result) { throw "Synthetic recorder closed the pipe while recording" }
+    }
+    $ciBytes = [Text.Encoding]::UTF8.GetBytes("stop`n")
+    $pipe.Write($ciBytes, 0, $ciBytes.Length); $pipe.Flush()
+    $ciDeadline = [DateTime]::UtcNow.AddSeconds(180)
+    $ciDone = $false
+    $ciPending = $reader.ReadLineAsync()
+    while (-not $ciDone -and [DateTime]::UtcNow -lt $ciDeadline) {
+        if (-not $ciPending.Wait(5000)) {
+            $process.Refresh()
+            if ($process.HasExited) { throw "Synthetic GUI exited with code $($process.ExitCode) while stopping" }
+            continue
+        }
+        $ciLine = $ciPending.Result
+        if ($null -eq $ciLine) { throw "Synthetic recorder closed the pipe before the expected state" }
+        if ($ciLine) {
+            $ciStatus = $ciLine | ConvertFrom-Json
+            if ($ciStatus.state -eq "done") { $ciDone = $true }
+        }
+        if (-not $ciDone) { $ciPending = $reader.ReadLineAsync() }
+    }
+    if (-not $ciDone) { throw "Synthetic recording did not reach done state within the bounded wait after stop" }
+    $ciRawTestMeeting = @(Get-ChildItem -LiteralPath $ciMeetingsRoot -Directory | Where-Object { $ciMeetingsBefore -notcontains $_.FullName }) | Select-Object -First 1
+    if (-not $ciRawTestMeeting) { throw "No new meeting folder created under $ciMeetingsRoot" }
+    $ciMeetingDir = $ciRawTestMeeting.FullName
+    # Without a failed transcription, this check would prove nothing.
+    if (Test-Path -LiteralPath (Join-Path $ciMeetingDir "transcript.md")) {
+        throw "The transcription succeeded although the test needs it to fail"
+    }
+    foreach ($relative in @("audio.ogg", ".tracks\mic.ogg", ".tracks\computer.ogg")) {
+        $target = Join-Path $ciMeetingDir $relative
+        if (-not (Test-Path -LiteralPath $target) -or (Get-Item -LiteralPath $target).Length -le 0) {
+            throw "Saved meeting is missing a non-empty $relative : $target"
+        }
+    }
+    $ciManifest = Get-ChildItem -LiteralPath $ciMeetingDir -Filter "*.meeting-recorder" -File | Select-Object -First 1
+    if (-not $ciManifest -or $ciManifest.Length -le 0) { throw "Saved meeting has no non-empty manifest (*.meeting-recorder)" }
+    $ciLeftovers = @()
+    foreach ($root in $ciStagingRoots) {
+        if (Test-Path -LiteralPath $root) {
+            $ciLeftovers += @(Get-ChildItem -LiteralPath $root -Directory | Where-Object { $ciStagingBefore -notcontains $_.FullName } | ForEach-Object { $_.FullName })
+        }
+    }
+    if ($ciLeftovers.Count -gt 0) {
+        throw "Raw staging folder still exists after the meeting was saved ($($ciLeftovers -join '; ')): unfinished_recordings would offer this already-saved meeting again at next startup"
+    }
+    Write-Output "Raw-tracks regression check passed: meeting saved and staging removed despite failed transcription"
 } finally {
     if ($reader) { $reader.Dispose() }
     elseif ($pipe) { $pipe.Dispose() }
@@ -122,4 +251,19 @@ try {
         if (-not $process.WaitForExit(5000)) { Stop-Process -Id $process.Id -Force }
     }
     $process.Dispose()
+    # Clean only what this test created; restore the prior config if any.
+    if ($ciRawTestMeeting) { Remove-Item -LiteralPath $ciRawTestMeeting.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    foreach ($root in $ciStagingRoots) {
+        if (Test-Path -LiteralPath $root) {
+            Get-ChildItem -LiteralPath $root -Directory | Where-Object { $ciStagingBefore -notcontains $_.FullName } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    foreach ($seedPath in $ciSeedCreated) { Remove-Item -LiteralPath $seedPath -Force -ErrorAction SilentlyContinue }
+    if (-not $ciNemotronDirExisted -and (Test-Path -LiteralPath $ciNemotronDir) -and -not (Get-ChildItem -LiteralPath $ciNemotronDir -Force)) { Remove-Item -LiteralPath $ciNemotronDir -Force -ErrorAction SilentlyContinue }
+    if ($ciConfigExisted) {
+        [IO.File]::WriteAllText($ciConfigFile, $ciConfigBackup, [Text.UTF8Encoding]::new($false))
+    } else {
+        Remove-Item -LiteralPath $ciConfigFile -Force -ErrorAction SilentlyContinue
+        if (-not $ciConfigDirExisted -and (Test-Path -LiteralPath $ciConfigDir) -and -not (Get-ChildItem -LiteralPath $ciConfigDir -Force)) { Remove-Item -LiteralPath $ciConfigDir -Force -ErrorAction SilentlyContinue }
+    }
 }

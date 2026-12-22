@@ -303,6 +303,93 @@ pub fn export_tracks(mic_raw: &Path, system_raw: &Path, meeting_dir: &Path) -> b
         })
 }
 
+/// Duration of a raw track (s16le, RATE, CHANNELS) from its size.
+fn raw_duration_secs(path: &Path) -> Option<f64> {
+    let bytes = std::fs::metadata(path).ok()?.len();
+    if bytes == 0 {
+        return None;
+    }
+    Some(bytes as f64 / (u64::from(RATE) * u64::from(CHANNELS) * 2) as f64)
+}
+
+/// Duration of a media file in seconds, measured by the bundled ffprobe.
+pub fn probe_duration_secs(path: &Path) -> Option<f64> {
+    let out = action_process::output(
+        silent_command(ffprobe())
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path),
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout)
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+}
+
+fn durations_match(expected: f64, measured: f64) -> bool {
+    let tolerance = (expected * 0.02).clamp(1.0, 5.0);
+    (measured - expected).abs() <= tolerance
+}
+
+fn sync_file(path: &Path) -> bool {
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.sync_data())
+        .is_ok()
+}
+
+/// True only when every file of a saved meeting is present with the raw
+/// tracks' duration and forced to disk: the listened audio for `format`,
+/// both `.tracks` files, and the manifest. Any unmeasurable duration is a
+/// failure, so the caller keeps the raw tracks.
+pub fn exports_verified(
+    mic_raw: &Path,
+    system_raw: &Path,
+    out: &Path,
+    format: Format,
+    manifest: &Path,
+) -> bool {
+    let Some(expected) = [raw_duration_secs(mic_raw), raw_duration_secs(system_raw)]
+        .into_iter()
+        .flatten()
+        .reduce(f64::max)
+    else {
+        return false;
+    };
+    let (mic_track, computer_track) = tracks(out);
+    let mut media = vec![mic_track, computer_track];
+    match format {
+        Format::Separate => {
+            media.push(out.join("mic.ogg"));
+            media.push(out.join("computer.ogg"));
+        }
+        Format::Mono | Format::Stereo => media.push(out.join("audio.ogg")),
+    }
+    let media_ok = media.iter().all(|path| {
+        path.is_file()
+            && std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+            && probe_duration_secs(path).is_some_and(|secs| durations_match(expected, secs))
+            && sync_file(path)
+    });
+    media_ok
+        && manifest.is_file()
+        && std::fs::metadata(manifest).is_ok_and(|m| m.len() > 0)
+        && sync_file(manifest)
+}
+
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
@@ -394,6 +481,81 @@ mod tests {
             (loud - quiet).abs() < 1.5,
             "mic {loud} dB, computer {quiet} dB"
         );
+    }
+
+    fn saved_meeting(label: &str, format: Format) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "omr-verified-{}-{unique}-{label}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mic, system) = (dir.join("mic.raw"), dir.join("system.raw"));
+        tone(&mic, 0.5, 3);
+        tone(&system, 0.5, 3);
+        assert!(export_audio(&mic, &system, &dir, format));
+        assert!(export_tracks(&mic, &system, &dir));
+        let manifest = dir.join("meeting.meeting-recorder");
+        std::fs::write(&manifest, b"{}\n").unwrap();
+        (dir, mic, system, manifest)
+    }
+
+    #[test]
+    fn verified_exports_pass_for_every_format() {
+        for format in Format::ALL {
+            let (dir, mic, system, manifest) = saved_meeting("good", format);
+            assert!(
+                exports_verified(&mic, &system, &dir, format, &manifest),
+                "{format:?}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn truncated_export_fails_verification() {
+        let (dir, mic, system, manifest) = saved_meeting("truncated", Format::Mono);
+        let (mic_track, _) = tracks(&dir);
+        OpenOptions::new()
+            .write(true)
+            .open(&mic_track)
+            .unwrap()
+            .set_len(128)
+            .unwrap();
+        assert!(!exports_verified(
+            &mic,
+            &system,
+            &dir,
+            Format::Mono,
+            &manifest
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_export_fails_verification() {
+        let (dir, mic, system, manifest) = saved_meeting("missing", Format::Mono);
+        let (_, computer_track) = tracks(&dir);
+        std::fs::remove_file(&computer_track).unwrap();
+        assert!(!exports_verified(
+            &mic,
+            &system,
+            &dir,
+            Format::Mono,
+            &manifest
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn duration_tolerance_is_capped() {
+        assert!(durations_match(3.0, 3.9));
+        assert!(!durations_match(3.0, 5.0));
+        assert!(durations_match(3600.0, 3596.0));
+        assert!(!durations_match(3600.0, 3540.0));
     }
 
     #[test]

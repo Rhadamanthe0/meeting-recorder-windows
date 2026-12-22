@@ -81,12 +81,34 @@ llm_base_url = "http://localhost:1234/v1"
 llm_model = "qwen3-4b-instruct"
 ```
 
+LLM local (résumé, actions, chapitres) :
+
+- Sans `llm_base_url`, l'app essaie LM Studio (`http://localhost:1234/v1`),
+  puis Ollama (`http://localhost:11434/v1`). Avec `llm_base_url`, seul ce
+  serveur est utilisé.
+- `llm_model` est facultatif. Réglé, il est employé tel quel. Absent,
+  l'app choisit `qwen3-4b-instruct` s'il est installé, sinon le premier
+  modèle de chat local installé. Un modèle cloud (qui enverrait le texte
+  hors du PC) et un modèle d'embedding ne sont jamais choisis
+  automatiquement.
+- LM Studio et les autres serveurs compatibles gardent
+  `/v1/chat/completions`. Ollama est reconnu par sa réponse puis utilisé
+  via son API native `/api/chat`, sans troncature silencieuse : si le
+  texte dépasse le contexte, l'app affiche l'erreur au lieu de résumer un
+  texte coupé.
+- Le contexte Ollama se règle côté Ollama, pas dans l'app : par défaut il
+  est petit (4k tokens sous 24 Gio de mémoire vidéo). Pour une longue
+  réunion, démarrez Ollama avec par exemple
+  `OLLAMA_CONTEXT_LENGTH=32768` (variable d'environnement du serveur).
+
 ## Limites
 
 Les tests du runner Windows utilisent des entrées audio simulées et une sortie
 silencieuse : voir [les contrôles CI sans périphériques réels](docs/ci-audio-windows.md).
 
-- Transcription longue sur CPU possible.
+- Transcription longue sur CPU possible. Pendant la transcription, la mise
+  en veille automatique du PC est empêchée (l'écran peut s'éteindre) ; la
+  mise en veille manuelle et la fermeture du capot ne sont pas empêchées.
 - Modèle défaut large-v3-turbo (~1,6 Go téléchargés, lent sur CPU : prévoir large pour une longue réunion).
 - Pour tester vite : `model = "small"` dans config.toml.
 
