@@ -52,22 +52,25 @@ $ciConfigDirExisted = Test-Path -LiteralPath $ciConfigDir
 $ciConfigExisted = Test-Path -LiteralPath $ciConfigFile
 $ciConfigBackup = $null
 if ($ciConfigExisted) { $ciConfigBackup = [IO.File]::ReadAllText($ciConfigFile) }
-$ciConfigLines = @()
+$ciRootLines = @()
+$ciTableLines = @()
 if ($ciConfigExisted) {
     $inTable = $false
     foreach ($line in ($ciConfigBackup -split "`r?`n")) {
         if ($line.Trim().StartsWith("[")) { $inTable = $true }
-        if (-not $inTable -and $line.Trim() -match '^model\s*=') { continue }
-        $ciConfigLines += $line
+        if ($inTable) { $ciTableLines += $line; continue }
+        if ($line.Trim() -match '^model\s*=') { continue }
+        $ciRootLines += $line
     }
 }
 New-Item -ItemType Directory -Force -Path $ciConfigDir | Out-Null
-$ciConfigText = (@($ciConfigLines) + 'model = "ci-missing-model"') -join "`n"
+# Root keys first: config_value() only reads keys before the first table.
+$ciConfigText = (@($ciRootLines) + 'model = "ci-missing-model"' + @($ciTableLines)) -join "`n"
 [IO.File]::WriteAllText($ciConfigFile, $ciConfigText + "`n", [Text.UTF8Encoding]::new($false))
 # Bogus speaker-model files at/above nemotron::ensure() minimum sizes: the
 # load fails fast (non-fatal for voices) instead of downloading first.
 $ciSeedCreated = @()
-$ciNemotronDir = Join-Path $env:LOCALAPPDATA "$ciAppName\models\nemotron-3-diarization"
+$ciNemotronDir = Join-Path $env:APPDATA "$ciAppName\models\nemotron-3-diarization"
 $ciNemotronDirExisted = Test-Path -LiteralPath $ciNemotronDir
 foreach ($seed in @(@{ Name = "model_quantized.onnx"; Bytes = 300000 }, @{ Name = "model_quantized.onnx_data"; Bytes = 120000000 })) {
     $seedPath = Join-Path $ciNemotronDir $seed.Name
