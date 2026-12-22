@@ -1941,4 +1941,25 @@ mod tests {
         drop(SleepGuard::new());
         drop(SleepGuard::new());
     }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn sleep_guard_holds_system_required_until_drop() {
+        use windows_sys::Win32::System::Power::{
+            ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        };
+        let guard = SleepGuard::new();
+        // SAFETY: probing this thread's own state; the flags passed back
+        // keep the guard's requirement in force while it is alive.
+        let held = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        assert_ne!(held & ES_SYSTEM_REQUIRED, 0);
+        drop(guard);
+        // SAFETY: same probe after the drop must see the requirement gone;
+        // the final call clears the flag this probe set again.
+        let released = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        assert_eq!(released & ES_SYSTEM_REQUIRED, 0);
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
 }
