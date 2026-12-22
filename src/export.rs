@@ -525,7 +525,13 @@ mod tests {
             .unwrap()
             .set_len(128)
             .unwrap();
-        assert!(!exports_verified(&mic, &system, &dir, Format::Mono, &manifest));
+        assert!(!exports_verified(
+            &mic,
+            &system,
+            &dir,
+            Format::Mono,
+            &manifest
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -534,7 +540,13 @@ mod tests {
         let (dir, mic, system, manifest) = saved_meeting("missing", Format::Mono);
         let (_, computer_track) = tracks(&dir);
         std::fs::remove_file(&computer_track).unwrap();
-        assert!(!exports_verified(&mic, &system, &dir, Format::Mono, &manifest));
+        assert!(!exports_verified(
+            &mic,
+            &system,
+            &dir,
+            Format::Mono,
+            &manifest
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

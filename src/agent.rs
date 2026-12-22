@@ -1144,9 +1144,7 @@ fn post_chat(
         .map(str::to_owned)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
-            ChatFailure::Other(
-                first_line(&body).unwrap_or_else(|| format!("{base}: empty answer")),
-            )
+            ChatFailure::Other(first_line(&body).unwrap_or_else(|| format!("{base}: empty answer")))
         })
 }
 
@@ -1575,8 +1573,8 @@ not json"#;
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             let _ = stream.set_nonblocking(false);
-                            let _ = stream
-                                .set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                             let Some((path, body)) = read_http_request(&mut stream) else {
                                 continue;
                             };
@@ -1678,8 +1676,7 @@ not json"#;
             "/api/tags" => ollama_tags(&[serde_json::json!({"name": "llama3.2:latest"})]),
             "/api/chat" => (
                 404,
-                r#"{"error":"model 'llama3.2:latest' not found, try pulling it first"}"#
-                    .to_owned(),
+                r#"{"error":"model 'llama3.2:latest' not found, try pulling it first"}"#.to_owned(),
             ),
             _ => (404, r#"{"error":"not found"}"#.to_owned()),
         });
@@ -1687,7 +1684,12 @@ not json"#;
         let error = run_for(from_ref(&server.base), None, "prompt", "text").unwrap_err();
         assert!(error.contains("llama3.2:latest"), "{error}");
         assert!(error.contains("not found"), "{error}");
-        assert!(server.paths().iter().all(|path| path != "/chat/completions"));
+        assert!(
+            server
+                .paths()
+                .iter()
+                .all(|path| path != "/chat/completions")
+        );
     }
 
     #[test]
