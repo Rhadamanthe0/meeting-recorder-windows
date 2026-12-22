@@ -339,7 +339,8 @@ pub fn probe_duration_secs(path: &Path) -> Option<f64> {
 }
 
 fn durations_match(expected: f64, measured: f64) -> bool {
-    (measured - expected).abs() <= (expected * 0.02).max(1.0)
+    let tolerance = (expected * 0.02).clamp(1.0, 5.0);
+    (measured - expected).abs() <= tolerance
 }
 
 fn sync_file(path: &Path) -> bool {
@@ -535,6 +536,14 @@ mod tests {
         std::fs::remove_file(&computer_track).unwrap();
         assert!(!exports_verified(&mic, &system, &dir, Format::Mono, &manifest));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn duration_tolerance_is_capped() {
+        assert!(durations_match(3.0, 3.9));
+        assert!(!durations_match(3.0, 5.0));
+        assert!(durations_match(3600.0, 3596.0));
+        assert!(!durations_match(3600.0, 3540.0));
     }
 
     #[test]
