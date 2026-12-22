@@ -15,6 +15,8 @@ sur une autre machine Windows hébergée neuve. La publication du workflow
 réservé aux tests. Sur Windows :
 
 - le microphone est un ton généré de 440 Hz, l'audio système un ton de 880 Hz ;
+  chaque ton dure 0,6 s par seconde, car le programme prend un ton continu
+  pour un bruit de fond et ne lance pas la transcription ;
 - ces paquets mono float32 à 44,1 kHz traversent le convertisseur et le chemin
   d'enregistrement réels (48 kHz stéréo, pause, reprise, flush et arrêt) ;
 - la lecture décode les fichiers vers un sink silencieux en mémoire ;

@@ -220,6 +220,10 @@ try {
     $ciRawTestMeeting = @(Get-ChildItem -LiteralPath $ciMeetingsRoot -Directory | Where-Object { $ciMeetingsBefore -notcontains $_.FullName }) | Select-Object -First 1
     if (-not $ciRawTestMeeting) { throw "No new meeting folder created under $ciMeetingsRoot" }
     $ciMeetingDir = $ciRawTestMeeting.FullName
+    # Without a failed transcription, this check would prove nothing.
+    if (Test-Path -LiteralPath (Join-Path $ciMeetingDir "transcript.md")) {
+        throw "The transcription succeeded although the test needs it to fail"
+    }
     foreach ($relative in @("audio.ogg", ".tracks\mic.ogg", ".tracks\computer.ogg")) {
         $target = Join-Path $ciMeetingDir $relative
         if (-not (Test-Path -LiteralPath $target) -or (Get-Item -LiteralPath $target).Length -le 0) {

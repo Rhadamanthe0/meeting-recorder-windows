@@ -273,9 +273,12 @@ fn synthetic_loop(device: &str, weak: std::sync::Weak<Mutex<Inner>>) {
     while let Some(shared) = weak.upgrade() {
         let packet: Vec<u8> = (0..882)
             .flat_map(|_| {
-                let sample = (std::f64::consts::TAU * frequency * frame as f64 / 44_100.0).sin()
-                    as f32
-                    * 0.25;
+                // 0.6 s of tone, 0.4 s of silence: a steady tone counts as
+                // background noise, and the models are then never loaded.
+                let on = frame % 44_100 < 26_460;
+                let level = if on { 0.25 } else { 0.0 };
+                let angle = std::f64::consts::TAU * frequency * frame as f64 / 44_100.0;
+                let sample = angle.sin() as f32 * level;
                 frame += 1;
                 sample.to_le_bytes()
             })
