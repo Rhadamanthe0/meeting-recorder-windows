@@ -979,9 +979,7 @@ fn discover(base: &str) -> Result<Discovered, String> {
                         .as_str()
                         .is_some_and(|remote| !remote.is_empty())
                     || is_cloud_name(&name)
-                    || entry["remote_model"]
-                        .as_str()
-                        .is_some_and(is_cloud_name);
+                    || entry["remote_model"].as_str().is_some_and(is_cloud_name);
                 Some(ServerModel {
                     embedding: is_embedding_name(&name),
                     cloud,
@@ -1115,8 +1113,7 @@ fn post_chat(
         }
     })?;
     if status != 200 {
-        let detail = first_line(&body)
-            .unwrap_or_else(|| format!("HTTP {status}"));
+        let detail = first_line(&body).unwrap_or_else(|| format!("HTTP {status}"));
         let lower = body.to_lowercase();
         if kind == ServerKind::Ollama
             && (lower.contains("context") || lower.contains("too many tokens"))
