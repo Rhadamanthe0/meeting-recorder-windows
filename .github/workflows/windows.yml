@@ -294,9 +294,6 @@ jobs:
         run: python bench/tests.py
 
       # Contrôle sur le lock commité.
-      - name: Check
-        run: cargo check --locked
-
       - name: Test
         run: cargo test --locked
 

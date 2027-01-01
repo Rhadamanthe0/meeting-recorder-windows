@@ -208,9 +208,6 @@ jobs:
       # fail-closed : échoue au lieu de résoudre silencieusement. Le lock se met
       # à jour par PR relue, pas en CI.
       # Contrôle sur le lock commité.
-      - name: Check
-        run: cargo check --locked
-
       - name: Test
         run: cargo test --locked
 
