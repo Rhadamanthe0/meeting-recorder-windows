@@ -4,7 +4,7 @@ name: windows
 # Pour chaque PR, une seule CI. Tests des tags via release.yml.
 on:
   push:
-    branches: [master]
+    branches: [main]
   # Un brouillon ne lance aucune CI : le contrôle obligatoire manque, donc
   # GitHub bloque la fusion. Après un push, repasser la PR en brouillon, puis prête.
   pull_request:

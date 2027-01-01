@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag v existant à publier (ex v0.1.10) ; absent = échec, jamais master"
+        description: "Tag v existant à publier (ex v0.1.10) ; absent = échec, jamais main"
         required: true
         default: ""
         type: string
@@ -49,7 +49,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Dispatch manuel : le tag doit exister sur origin, sinon échec.
-      # Publier un MSI `X.Y.Z` depuis master quand `vX.Y.Z` n'existe pas est
+      # Publier un MSI `X.Y.Z` depuis main quand `vX.Y.Z` n'existe pas est
       # interdit : la chaîne est tag existant -> checkout exact -> version
       # Cargo == version tag -> build MSI -> smoke test de CE MSI ->
       # publication du même artefact.
@@ -61,7 +61,7 @@ jobs:
           git fetch origin --tags --force
           git rev-parse --verify "refs/tags/$env:TAG" 2>$null
           if ($LASTEXITCODE -ne 0) {
-            throw "tag $env:TAG absent d'origin : dispatch refusé (jamais de build depuis master pour une release X.Y.Z)"
+            throw "tag $env:TAG absent d'origin : dispatch refusé (jamais de build depuis main pour une release X.Y.Z)"
           }
           git checkout "refs/tags/$env:TAG"
           Write-Output "[ci] checkout tag $env:TAG"

@@ -30,7 +30,7 @@ use crate::action_process as process;
 /// when there are none yet.
 #[cfg(target_os = "windows")]
 pub const DOCS: &str =
-    "https://github.com/Rhadamanthe0/meeting-recorder-windows/blob/master/docs/actions-windows.md";
+    "https://github.com/Rhadamanthe0/meeting-recorder-windows/blob/main/docs/actions-windows.md";
 #[cfg(not(target_os = "windows"))]
 pub const DOCS: &str =
     "https://github.com/jankeesvw/omarchy-meeting-recorder/blob/main/docs/actions.md";

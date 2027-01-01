@@ -1,13 +1,13 @@
 name: tag-on-version
 
-# Tag de release automatique quand master porte une version non taggee.
+# Tag de release automatique quand main porte une version non taggee.
 # Le tag v* declenche le workflow `release` (release.yml).
 # Les pushs effectues avec le GITHUB_TOKEN (bot) ne produisent AUCUN
 # evenement push declencheur (anti-boucle GitHub) : ce workflow ne tag que
 # les merges de comptes reels.
 on:
   push:
-    branches: [master]
+    branches: [main]
 
 permissions:
   contents: write
@@ -50,4 +50,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
-          gh workflow run release.yml --ref master -f "tag=v$VERSION"
+          gh workflow run release.yml --ref main -f "tag=v$VERSION"
