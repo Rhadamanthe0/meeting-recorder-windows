@@ -19,5 +19,5 @@ if ($native -lt (Get-StepPosition 'Expose GTK au build GNU') -or $native -gt $ca
     throw 'Fingerprint the prepared native tools before restoring Cargo cache.'
 }
 if ((Get-StepPosition 'Vérifie GNU après restauration du cache') -lt $cache) { throw 'The GNU check must follow cache restoration.' }
-if ((Get-StepPosition 'Check') -lt $cache) { throw 'Cargo compilation must follow cache restoration.' }
+if ((Get-StepPosition 'Test') -lt $cache) { throw 'Cargo compilation must follow cache restoration.' }
 Write-Output 'OK: cache restore and export share the prepared tool environment'
