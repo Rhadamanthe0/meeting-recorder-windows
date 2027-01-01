@@ -23,9 +23,22 @@ diarisation Nemotron ONNX, résumé via LM Studio/Ollama OpenAI-compatible).
 - `src/action_process.rs` : Job Objects pour les actions et les outils audio
   (lecture, import, export, décodage, sondes et formes d'onde), avec arrêt des
   descendants à la fermeture du job, y compris lors d'un crash du processus.
+- `src/agent.rs` : LLM local — LM Studio `http://localhost:1234/v1` puis
+  Ollama `http://localhost:11434/v1`, config `llm_base_url` / `llm_model`,
+  sans outils. Les modèles sont découverts sur le serveur (`/api/tags`
+  pour Ollama, `/models` sinon) : `llm_model` réglé est employé tel quel,
+  sinon `qwen3-4b-instruct` s'il est listé, puis le premier modèle local
+  qui n'est ni cloud ni embedding. Ollama est reconnu par sa réponse et
+  utilisé via `/api/chat` (`stream`, `truncate` et `shift` à false, donc
+  erreur explicite si le texte dépasse le contexte ; `num_ctx` n'est
+  jamais réglé par l'app) ; LM Studio garde `/v1/chat/completions`.
 - `hyprctl`/bar-widget neutralisés (`should_offer() == false` sur Windows).
-
-LLM local et packaging : voir `README.md` (sections Config, Installation et CI).
+- Packaging V1 : `README.md` (fork), MSI per-user WiX v3 (`packaging/windows/`,
+  construit en CI, publié en release ; `MeetingRecorder-<version>.msi`,
+  double-clic sans admin) + voie source avancée (Rust GNU, MSYS2 UCRT64,
+  ffmpeg, `cargo build --release`), `.github/workflows/windows.yml`
+  (build et vérifications GUI/MSI sur les runners Windows hébergés par GitHub,
+  y compris pour les PR de forks), `.gitignore` complété.
 
 Écart de nommage connu (réel, cf. `src/main.rs:27`) : le binaire Cargo est
 `meeting-recorder-windows`, mais `APP_NAME` vaut encore
@@ -37,6 +50,9 @@ et les messages d'aide gardent l'ancien nom. La doc suit le réel.
 1. Icône tray Windows.
 2. Tests audio réels (matériel WASAPI). La CI couvre la capture de tons
    synthétiques et le décodage vers une sortie silencieuse, sans pilote audio.
+
+Le build GTK et les contrôles GUI/MSI sont validés par la CI Windows du
+8 octobre 2026 ; voir [les tests sans périphériques réels](docs/ci-audio-windows.md).
 
 ## Limites connues
 
